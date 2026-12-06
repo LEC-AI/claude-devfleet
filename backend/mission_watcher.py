@@ -42,6 +42,9 @@ NIGHT_RESUME_MAX = int(os.environ.get("DEVFLEET_NIGHT_RESUME_MAX", "30"))
 API_URL = os.environ.get("DEVFLEET_API_URL", "http://localhost:18801")
 RESUMABLE_ERRORS = ("rate_limit_exhausted", "transient_exhausted", "unknown_early_exit")
 NIGHT_TAG_SQL = "EXISTS (SELECT 1 FROM json_each(m.tags) t WHERE t.value = 'night')"
+# A night mission also tagged "anytime" ignores the window (day shift) but keeps
+# every other night behaviour: one per repo, auto-resume, nightshift branch.
+ANYTIME_TAG_SQL = "EXISTS (SELECT 1 FROM json_each(m.tags) t WHERE t.value = 'anytime')"
 
 
 def in_night_window() -> bool:
@@ -72,7 +75,7 @@ async def _find_eligible_missions(limit: int) -> list[dict]:
                      SELECT id FROM missions WHERE status = 'completed'
                    )
                  )
-                 AND (NOT """ + NIGHT_TAG_SQL + """ OR (? = 1 AND NOT EXISTS (
+                 AND (NOT """ + NIGHT_TAG_SQL + """ OR ((? = 1 OR """ + ANYTIME_TAG_SQL + """) AND NOT EXISTS (
                    SELECT 1 FROM missions r WHERE r.project_id = m.project_id
                      AND r.status = 'running'
                      AND EXISTS (SELECT 1 FROM json_each(r.tags) t WHERE t.value = 'night'))))
@@ -108,6 +111,7 @@ async def _find_resumable_night_missions(limit: int) -> list[str]:
                  AND NOT EXISTS (SELECT 1 FROM missions r WHERE r.project_id = m.project_id
                    AND r.status = 'running'
                    AND EXISTS (SELECT 1 FROM json_each(r.tags) t WHERE t.value = 'night'))
+                 AND (? = 1 OR """ + ANYTIME_TAG_SQL + """)
                  AND s.error_type IN (?, ?, ?)
                  AND s.claude_session_id IS NOT NULL AND s.claude_session_id != ''
                  AND datetime(s.ended_at) <= datetime('now', ?)
@@ -119,7 +123,7 @@ async def _find_resumable_night_missions(limit: int) -> list[str]:
                GROUP BY m.project_id
                ORDER BY m.priority DESC, m.created_at ASC
                LIMIT ?""",
-            (*RESUMABLE_ERRORS, f"-{NIGHT_RESUME_GAP_MIN} minutes", NIGHT_RESUME_MAX,
+            (1 if in_night_window() else 0, *RESUMABLE_ERRORS, f"-{NIGHT_RESUME_GAP_MIN} minutes", NIGHT_RESUME_MAX,
              f"-{NIGHT_RESUME_GAP_MIN} minutes", limit),
         )
         return [r["id"] for r in rows]
@@ -129,7 +133,7 @@ async def _find_resumable_night_missions(limit: int) -> list[str]:
 
 async def _auto_resume_night(slots: int) -> int:
     """Resume quota-killed night missions through the API's own resume route."""
-    if slots <= 0 or not in_night_window():
+    if slots <= 0:
         return 0
     resumed = 0
     async with httpx.AsyncClient(timeout=15) as client:
