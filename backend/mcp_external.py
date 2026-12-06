@@ -409,11 +409,9 @@ async def _dispatch_mission(args: dict, conn) -> dict:
     await conn.commit()
 
     # Import and dispatch
-    USE_SDK = os.environ.get("DEVFLEET_ENGINE", "sdk").lower() == "sdk"
-    if USE_SDK:
-        from sdk_engine import dispatch_mission
-    else:
-        from dispatcher import dispatch_mission
+    from engine_loader import get_engine
+    _, _eng = get_engine()
+    dispatch_mission = _eng.dispatch_mission
 
     # Build opts from args
     from models import DispatchOptions
@@ -611,7 +609,9 @@ async def _cancel_mission(args: dict, conn) -> dict:
 
     # Try to cancel the process
     try:
-        from sdk_engine import cancel_session
+        from engine_loader import get_engine
+        _, _eng = get_engine()
+        cancel_session = _eng.cancel_session
         await cancel_session(sid)
     except Exception as e:
         log.warning(f"cancel_session failed for {sid}: {e}")

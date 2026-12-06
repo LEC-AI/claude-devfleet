@@ -167,7 +167,9 @@ async def _emit_event(mission_id: str, event_type: str, source_mission_id: str |
 async def _dispatch_eligible(mission: dict):
     """Dispatch a single eligible mission."""
     # Import here to avoid circular imports
-    from sdk_engine import dispatch_mission, running_tasks
+    from engine_loader import get_engine
+    _, _eng = get_engine()
+    dispatch_mission, running_tasks = _eng.dispatch_mission, _eng.running_tasks
     from prompt_template import build_prompt
 
     mission_id = mission["id"]
@@ -220,7 +222,9 @@ async def _watch_loop():
     while True:
         try:
             # Import here to get current state
-            from sdk_engine import running_tasks
+            from engine_loader import get_engine
+            _, _eng = get_engine()
+            running_tasks = _eng.running_tasks
 
             running = sum(1 for t in running_tasks.values() if not t.done())
             slots = MAX_CONCURRENT_AGENTS - running

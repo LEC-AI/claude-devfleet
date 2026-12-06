@@ -74,6 +74,7 @@ Claude DevFleet supports two dispatch engines, selectable via `DEVFLEET_ENGINE`:
 |--------|------|--------------|
 | `sdk` (default) | Claude Code SDK | Uses `claude-code-sdk` Python API with native async streaming, MCP server attachment, structured message types |
 | `cli` | CLI subprocess | Spawns `claude` CLI with `--output-format stream-json`, parses stdout events |
+| `agy` | Google Antigravity CLI | Spawns `agy` with `--output-format stream-json`, `--conversation` resume, `agy usage` 5h/weekly quota guard, and `gate.py` fix loops |
 
 ## Quick Start
 
