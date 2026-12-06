@@ -194,15 +194,9 @@ def _running_tasks_dict() -> dict:
     installed) — sdk_engine.running_tasks is the wrong dict to read under
     DEVFLEET_ENGINE=cli, dispatcher.running_tasks is the wrong one under sdk.
     """
-    use_sdk = os.environ.get("DEVFLEET_ENGINE", "sdk").lower() == "sdk"
-    if use_sdk:
-        try:
-            from sdk_engine import running_tasks
-            return running_tasks
-        except ImportError:
-            pass
-    from dispatcher import running_tasks
-    return running_tasks
+    from engine_loader import get_engine
+    _, eng = get_engine()
+    return eng.running_tasks
 
 
 async def available_slots(project_id: str | None = None) -> int:

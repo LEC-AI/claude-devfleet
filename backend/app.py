@@ -35,19 +35,16 @@ from remote_control import (start_remote_control, stop_remote_control,
 # Feature flags
 ENABLE_REMOTE_CONTROL = os.environ.get("DEVFLEET_ENABLE_REMOTE_CONTROL", "false").lower() == "true"
 
-# SDK engine is the new default; fall back to CLI dispatcher if SDK unavailable
-USE_SDK_ENGINE = os.environ.get("DEVFLEET_ENGINE", "sdk").lower() == "sdk"
-if USE_SDK_ENGINE:
-    try:
-        from sdk_engine import dispatch_mission, resume_mission, cancel_session, takeover_session, running_tasks
-        log_engine = "sdk"
-    except ImportError:
-        from dispatcher import dispatch_mission, resume_mission, cancel_session, running_tasks
-        log_engine = "cli (sdk_engine import failed)"
-        USE_SDK_ENGINE = False
-else:
-    from dispatcher import dispatch_mission, resume_mission, cancel_session, running_tasks
-    log_engine = "cli"
+# Engine selection via DEVFLEET_ENGINE: sdk (default) | cli | agy
+from engine_loader import get_engine
+log_engine, _engine_mod = get_engine()
+USE_SDK_ENGINE = log_engine == "sdk"
+dispatch_mission = _engine_mod.dispatch_mission
+resume_mission = _engine_mod.resume_mission
+cancel_session = _engine_mod.cancel_session
+running_tasks = _engine_mod.running_tasks
+if hasattr(_engine_mod, "takeover_session"):
+    takeover_session = _engine_mod.takeover_session
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(message)s")
 log = logging.getLogger("devfleet")
@@ -941,10 +938,8 @@ async def get_session(sid: str):
 
 @app.get("/api/sessions/{sid}/stream")
 async def stream_session(sid: str):
-    if USE_SDK_ENGINE:
-        from sdk_engine import subscribe_session
-    else:
-        from dispatcher import subscribe_session
+    _, _eng = get_engine()
+    subscribe_session = _eng.subscribe_session
 
     async def event_stream():
         async for event in subscribe_session(sid):

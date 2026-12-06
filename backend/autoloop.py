@@ -27,11 +27,10 @@ from datetime import datetime, timezone
 import db
 from prompt_template import build_prompt
 
-# Use SDK engine if available, fall back to CLI dispatcher
-try:
-    from sdk_engine import dispatch_mission, running_tasks
-except ImportError:
-    from dispatcher import dispatch_mission, running_tasks
+# Resolve active engine via DEVFLEET_ENGINE (sdk | cli | agy)
+from engine_loader import get_engine
+_, _eng = get_engine()
+dispatch_mission, running_tasks = _eng.dispatch_mission, _eng.running_tasks
 
 log = logging.getLogger("devfleet.autoloop")
 
