@@ -11,6 +11,7 @@ Uses the claude-code-sdk Python API to run agents with:
 """
 
 import asyncio
+import re
 import json
 import logging
 import os
@@ -56,6 +57,7 @@ import db
 from prompt_template import build_prompt
 from worktree import create_worktree, cleanup_worktree, NIGHT_BRANCH
 from models import TOOL_PRESETS, DispatchOptions
+import gate
 
 import httpx
 import random
@@ -131,7 +133,17 @@ def _is_transient_error(exc: Exception, stderr: str = "", exit_code: int | None 
     return False
 
 
-def _classify_error(exc_or_msg, stderr: str = "", exit_code: int | None = None) -> str:
+_USAGE_LIMIT_RE = re.compile(r"hit your [^\n]{0,40}limit|usage limit reached|limit · resets", re.IGNORECASE)
+
+
+def _hit_usage_limit(output_tail: str) -> bool:
+    """Subscription limits arrive as the session's last words ("You've hit your 5-hour
+    limit · resets 11pm"), not as an API error. Narrow on purpose: missions that are
+    ABOUT rate limiting must not match."""
+    return bool(_USAGE_LIMIT_RE.search((output_tail or "")[-400:]))
+
+
+def _classify_error(exc_or_msg, stderr: str = "", exit_code: int | None = None, output_tail: str = "") -> str:
     """Map an error string to a stable taxonomy clients can branch on.
 
     Now also inspects the real CLI stderr (captured per-session) and the
@@ -142,6 +154,8 @@ def _classify_error(exc_or_msg, stderr: str = "", exit_code: int | None = None) 
     """
     msg = str(exc_or_msg).lower()
     stderr_low = (stderr or "").lower()
+    if _hit_usage_limit(output_tail):
+        return "rate_limit_exhausted"
     if any(p in msg for p in ("rate limit", "rate_limit", "429", "overloaded", "quota")):
         return "rate_limit_exhausted"
     if stderr_low and any(p in stderr_low for p in ("rate limit", "rate_limit", "429", "overloaded", "quota")):
@@ -380,11 +394,17 @@ def _build_sdk_options(
     """Build ClaudeCodeOptions from mission config + dispatch overrides."""
 
     # Model selection: override > mission > default
-    model = "claude-opus-4-6"
+    model = "claude-sonnet-5"
     if opts and opts.model:
         model = opts.model
     elif mission.get("model"):
         model = mission["model"]
+    # Every session on one model while Opus eats the quota:
+    # missions store Opus by default (the missions.model column default).
+    model = os.environ.get("DEVFLEET_FORCE_MODEL", "claude-sonnet-5") or model
+    tag_model, tag_effort = gate.run_settings(mission)
+    model = tag_model or model
+    effort = tag_effort or os.environ.get("DEVFLEET_DEFAULT_EFFORT") or None
 
     # Allowed tools: override > preset > mission config > full
     allowed_tools = []
@@ -496,6 +516,8 @@ def _build_sdk_options(
         # instead of the SDK's "Check stderr output for details" placeholder.
         kwargs["debug_stderr"] = stderr_file
         kwargs["extra_args"] = {"debug-to-stderr": None}
+    if effort:
+        kwargs.setdefault("extra_args", {})["effort"] = effort
     return ClaudeCodeOptions(**kwargs)
 
 
@@ -669,7 +691,7 @@ async def _run_agent(
             extra_mcp_servers=extra_mcp or None,
             stderr_file=stderr_file,
         )
-        model_used = sdk_options.model or "claude-opus-4-6"
+        model_used = sdk_options.model or "claude-sonnet-5"
 
         log.info(
             "SDK dispatch session %s for mission '%s' in %s (model: %s, worktree: %s, resume: %s)",
@@ -696,6 +718,7 @@ async def _run_agent(
         retry_max = (opts.retry_max_delay if opts else DEFAULT_RETRY_MAX_DELAY) or DEFAULT_RETRY_MAX_DELAY
         retry_count = 0
         last_transient_error = ""
+        gate_ok, gate_output, gate_round = True, "", 0
 
         # ── Stream messages from the SDK (with retry on transient errors) ──
         while True:
@@ -770,7 +793,18 @@ async def _run_agent(
                                 "cost": total_cost,
                             })
 
-                break  # Success — exit retry loop
+                if _hit_usage_limit("".join(output_chunks[-3:])):
+                    raise RuntimeError("usage limit reached (session ended on the limit message)")
+                gate_ok, gate_output = await gate.run_gate(mission, worktree_path)
+                if gate_ok or gate_round >= gate.GATE_FIX_ROUNDS or not current_resume_id:
+                    break  # Success (or out of gate-fix rounds) — exit retry loop
+                gate_round += 1
+                log.warning("Session %s: gate failed, fix round %d/%d", session_id, gate_round, gate.GATE_FIX_ROUNDS)
+                _broadcast(session_id, {"type": "text", "text": f"\n[gate failed — fix round {gate_round}]\n"})
+                attempt_prompt = gate.GATE_FIX_PROMPT.format(
+                    round=gate_round, rounds=gate.GATE_FIX_ROUNDS, output=gate_output)
+                existing_cost, existing_tokens = total_cost, total_tokens  # keep adding across rounds
+                continue
 
             except asyncio.CancelledError:
                 raise  # Don't retry cancellations
@@ -826,6 +860,7 @@ async def _run_agent(
                     # transient as 'permanent_error'.
                     error_type = _classify_error(
                         query_exc, stderr=live_stderr, exit_code=exit_code,
+                        output_tail="".join(output_chunks[-3:]),
                     )
                     try:
                         conn = await db.get_db()
@@ -901,7 +936,7 @@ async def _run_agent(
         # Try to merge if validation passed; on merge failure → mission fails as merge_blocked
         merge_failed = False
         merge_error_msg = ""
-        if validation_ok and worktree_path:
+        if validation_ok and gate_ok and worktree_path:
             merge_result = await cleanup_worktree(
                 project_path, session_id, merge=True,
                 into=NIGHT_BRANCH if _is_night(mission) else None,
@@ -927,6 +962,13 @@ async def _run_agent(
                 _classify_error(last_transient_error) if last_transient_error else "no_work_done"
             )
             last_error = validation_reason
+        elif not gate_ok:
+            final_status = "failed"
+            error_type = "gate_failed"
+            last_error = (
+                f"Integration gate failed after {gate_round} fix round(s); work NOT merged, "
+                f"worktree preserved at {worktree_path}. Gate output tail:\n{gate_output[-1500:]}"
+            )
         elif merge_failed:
             final_status = "failed"
             error_type = "merge_blocked"
@@ -1067,7 +1109,8 @@ async def _run_agent(
         # Pull the real CLI stderr we tee'd to a per-session file; this is what
         # the SDK hides behind "Check stderr output for details".
         stderr_tail = _read_stderr_tail(session_id)
-        error_type = _classify_error(e, stderr=stderr_tail, exit_code=getattr(e, "exit_code", None))
+        error_type = _classify_error(e, stderr=stderr_tail, exit_code=getattr(e, "exit_code", None),
+                                     output_tail="".join(output_chunks[-3:]))
         log.exception("Session %s error (type=%s): %s", session_id, error_type, e)
         ended_at = datetime.now(timezone.utc).isoformat()
         full_output = "".join(output_chunks)
