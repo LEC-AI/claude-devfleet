@@ -155,6 +155,11 @@ async def _merge_branch_via_plumbing(project_path: str, branch_name: str, short_
     """
     # Fetch latest from origin so we merge against the real remote HEAD,
     # not a stale local cache.
+    # Is the checkout clean BEFORE any ref moves? Checked after, the index still
+    # describes the old commit, so it always looks dirty and the working tree is
+    # never synced again (every later merge leaves it staler).
+    code, before_status, _ = await _run(["git", "status", "--porcelain"], project_path)
+    was_clean = code == 0 and not before_status.strip()
     code, _, fetch_err = await _run(["git", "fetch", "origin"], project_path)
     if code != 0:
         log.warning("session %s: fetch origin failed, proceeding with local refs: %s",
@@ -346,8 +351,7 @@ async def _merge_branch_via_plumbing(project_path: str, branch_name: str, short_
     # Best-effort: if the project's working tree is clean, sync index+WD to the
     # new ref. If it's dirty, we leave it — the ref still advanced, and whoever
     # owns those uncommitted edits can deal with them.
-    code, status_lines, _ = await _run(["git", "status", "--porcelain"], project_path)
-    if code == 0 and not status_lines.strip():
+    if was_clean:
         await _run(["git", "reset", "--hard", target_ref], project_path)
         log.info("session %s: synced clean project WD to %s", short_id, target_ref)
     else:
