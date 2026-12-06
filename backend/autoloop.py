@@ -94,7 +94,24 @@ Rules:
 - If tests are missing, prioritize adding them before new features
 - Only use parallel tasks when they are truly independent (different files/features)
 - Max {max_parallel} parallel tasks based on available agent slots
+- You may look at the project with the read-only tools first. Your FINAL message must be only the JSON (or GOAL_COMPLETE), with no prose around it.
 """
+
+
+def _extract_plan(output: str) -> dict | None:
+    """The last top-level JSON plan in the planner's output (it may think out
+    loud or fence it before answering)."""
+    dec, i, found = json.JSONDecoder(), 0, None
+    while (i := output.find("{", i)) != -1:
+        try:
+            obj, end = dec.raw_decode(output, i)
+        except ValueError:
+            i += 1
+            continue
+        if isinstance(obj, dict) and ("title" in obj or "tasks" in obj):
+            found = obj
+        i = end
+    return found
 
 
 async def _run_planner(project: dict, goal: str, last_reports: list[dict], running_info: str, max_parallel: int) -> list[dict] | None:
@@ -125,18 +142,11 @@ async def _run_planner(project: dict, goal: str, last_reports: list[dict], runni
     if "GOAL_COMPLETE" in output:
         return None
 
-    # Parse JSON from output — handle potential markdown fences
-    text = output
-    if "```json" in text:
-        text = text.split("```json")[1].split("```")[0].strip()
-    elif "```" in text:
-        text = text.split("```")[1].split("```")[0].strip()
-
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError:
-        log.error("Planner returned unparseable output: %s", output[:500])
-        return None
+    parsed = _extract_plan(output)
+    if parsed is None:
+        # Not a plan; retried next iteration (returning None here ended the loop
+        # as if the goal were complete).
+        raise ValueError(f"planner returned unparseable output: {output[-300:]}")
 
     # Normalize to a list of tasks
     if parsed.get("parallel") and isinstance(parsed.get("tasks"), list):
@@ -152,13 +162,17 @@ async def _call_planner(prompt: str, cwd: str) -> str:
         from claude_code_sdk.types import TextBlock
 
         options = ClaudeCodeOptions(
-            model="claude-sonnet-4-6",
+            model="claude-sonnet-5",
             permission_mode="bypassPermissions",
-            max_turns=1,
+            # Room to read the project: with 1 turn, any tool use ends the CLI
+            # with exit code 1 ("Planner failed") on every real repo.
+            max_turns=40,  # a long review list ran the planner out of turns (exit 1)
+            allowed_tools=["Read", "Glob", "Grep", "LS"],  # the planner only looks
             cwd=cwd,
         )
 
         output_parts = []
+        final = ""
         async for message in sdk_query(prompt=prompt, options=options):
             if message is None:
                 continue
@@ -167,9 +181,9 @@ async def _call_planner(prompt: str, cwd: str) -> str:
                     if isinstance(block, TextBlock):
                         output_parts.append(block.text)
             elif hasattr(message, "result") and message.result:
-                output_parts.append(message.result)
+                final = message.result  # the planner's answer, not its working notes
 
-        return "\n".join(output_parts).strip()
+        return "\n".join([*output_parts, final]).strip()
 
     except ImportError:
         # Fall back to CLI subprocess
@@ -177,7 +191,7 @@ async def _call_planner(prompt: str, cwd: str) -> str:
             "claude",
             "--print",
             "--dangerously-skip-permissions",
-            "--model", "claude-sonnet-4-6",
+            "--model", "claude-sonnet-5",
             "-p", prompt,
             cwd=cwd,
             stdout=asyncio.subprocess.PIPE,
